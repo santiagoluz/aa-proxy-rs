@@ -16,6 +16,22 @@
 #[cfg(not(feature = "io-uring"))]
 use tokio::net::TcpStream as TokioTcpStream;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Hard backstop timeout for endpoint reads (`read_input_data`), shared by
+/// both backends. Historically hard-coded to 15 s; now set at session start
+/// from `read_timeout_secs`. The stall detector (`timeout_secs`) is the
+/// primary link watchdog — this only catches a truly hung endpoint read.
+static READ_TIMEOUT_MS: AtomicU64 = AtomicU64::new(15_000);
+
+pub fn read_timeout_ms() -> u64 {
+    READ_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+pub fn set_read_timeout_ms(ms: u64) {
+    READ_TIMEOUT_MS.store(ms.max(1_000), Ordering::Relaxed);
+}
+
 /// A readable/writable I/O endpoint (USB device, TCP stream, etc.).
 ///
 /// Both backends implement this; the blanket contract is:

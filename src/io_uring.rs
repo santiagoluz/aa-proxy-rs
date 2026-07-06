@@ -156,7 +156,10 @@ pub(crate) async fn read_input_data<A: Endpoint<A>>(
                 // read header
                 newdata = vec![0u8; HEADER_LENGTH];
                 let retval = device.read(newdata);
-                (n, newdata) = timeout(Duration::from_millis(15000), retval)
+                (n, newdata) = timeout(
+                    Duration::from_millis(crate::io_backend::read_timeout_ms()),
+                    retval,
+                )
                     .await
                     .context("read_input_data/header: EndpointIo timeout")?;
                 len = n.context("read_input_data/header: EndpointIo read error")?;
@@ -174,14 +177,20 @@ pub(crate) async fn read_input_data<A: Endpoint<A>>(
                 newdata = vec![0u8; payload_size];
             }
             let retval = device.read(newdata);
-            (n, newdata) = timeout(Duration::from_millis(15000), retval)
+            (n, newdata) = timeout(
+                    Duration::from_millis(crate::io_backend::read_timeout_ms()),
+                    retval,
+                )
                 .await
                 .context("read_input_data: EndpointIo timeout")?;
             len = n.context("read_input_data: EndpointIo read error")?;
         }
         IoDevice::TcpStreamIo(device) => {
             let retval = device.read(newdata);
-            (n, newdata) = timeout(Duration::from_millis(15000), retval)
+            (n, newdata) = timeout(
+                    Duration::from_millis(crate::io_backend::read_timeout_ms()),
+                    retval,
+                )
                 .await
                 .context("read_input_data: TcpStreamIo timeout")?;
             len = n.context("read_input_data: TcpStreamIo read error")?;

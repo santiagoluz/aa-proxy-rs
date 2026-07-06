@@ -159,6 +159,8 @@ pub struct ModifyContext {
     pub(crate) input_channel: Option<u8>,
     pub(crate) hu_tx: Option<Sender<Packet>>,
     pub(crate) hu_input_state: HuInputState,
+    /// Watchdog supervising injected VIDEO_FOCUS_REQUEST minimize attempts.
+    pub(crate) focus_recovery: Option<Arc<crate::focus_recovery::FocusRecovery>>,
     /// Shared offset→sink map. TCP listeners are created lazily from the rewritten SDR,
     /// so audio/video port count follows the actual media sink services instead of a fixed pool.
     pub(crate) media_sinks: SharedMediaSinks,
@@ -2116,6 +2118,12 @@ pub async fn pkt_modify_hook(
         return Ok(PacketAction::Forward);
     }
 
+    // Focus-recovery watchdog: sniff VIDEO_FOCUS_REQUEST/NOTIFICATION and ping
+    // traffic to supervise injected minimize attempts (see focus_recovery.rs).
+    if let Some(recovery) = ctx.focus_recovery.as_ref() {
+        recovery.observe_packet(proxy_type, pkt.channel, &pkt.payload);
+    }
+
     if let Some(handled) =
         run_wasm_hooks(proxy_type, pkt, ctx, cfg, script_registry.as_deref()).await?
     {
@@ -3936,6 +3944,7 @@ pub async fn proxy<D: IoDeviceTrait>(
     shared_media_channels: SharedMediaChannels,
     media_tap_endpoints: SharedMediaTapEndpoints,
     ws_event_tx: BroadcastSender<ServerEvent>,
+    focus_recovery: Option<Arc<crate::focus_recovery::FocusRecovery>>,
 ) -> Result<()> {
     let cfg = config.read().await.clone();
     let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
@@ -4180,6 +4189,7 @@ pub async fn proxy<D: IoDeviceTrait>(
         ev_tx,
         hu_tx,
         hu_input_state: HuInputState::default(),
+        focus_recovery,
         media_sinks,
         shared_media_channels,
         media_tap_endpoints,
@@ -4618,6 +4628,7 @@ mod tests {
             input_channel: None,
             hu_tx: None,
             hu_input_state: HuInputState::default(),
+            focus_recovery: None,
             media_sinks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_media_channels: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             media_tap_endpoints: Arc::new(RwLock::new(Vec::new())),

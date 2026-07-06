@@ -535,6 +535,17 @@ pub struct AppConfig {
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub btalias: Option<String>,
     pub timeout_secs: u16,
+    /// Hard backstop timeout for endpoint reads (USB/TCP), seconds. The stall
+    /// detector (`timeout_secs`) is the primary link watchdog; this only kills
+    /// a truly hung endpoint read. Was hard-coded to 15 s before.
+    pub read_timeout_secs: u16,
+    /// Supervise injected VIDEO_FOCUS_REQUEST (minimize) attempts: when the
+    /// focus handshake does not complete, probe with pings and try to restore
+    /// projection instead of letting the stall detector drop the session.
+    pub focus_recovery: bool,
+    /// How long (seconds) the focus-recovery watchdog suppresses the stall
+    /// detector while trying to recover a wedged focus handshake.
+    pub focus_recovery_grace_secs: u16,
     #[serde(
         default = "webserver_default_bind",
         deserialize_with = "empty_string_as_none"
@@ -948,6 +959,9 @@ impl Default for AppConfig {
             wlan_subnet: "10.0.0".to_string(),
             btalias: None,
             timeout_secs: 10,
+            read_timeout_secs: 45,
+            focus_recovery: true,
+            focus_recovery_grace_secs: 20,
             webserver: webserver_default_bind(),
             bt_timeout_secs: 120,
             mitm: false,
@@ -1293,6 +1307,9 @@ impl AppConfig {
             doc["btalias"] = value(alias);
         }
         doc["timeout_secs"] = value(self.timeout_secs as i64);
+        doc["read_timeout_secs"] = value(self.read_timeout_secs as i64);
+        doc["focus_recovery"] = value(self.focus_recovery);
+        doc["focus_recovery_grace_secs"] = value(self.focus_recovery_grace_secs as i64);
         if let Some(webserver) = &self.webserver {
             doc["webserver"] = value(webserver);
         }

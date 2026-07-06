@@ -110,7 +110,7 @@ pub(crate) async fn read_input_data<D: IoDeviceTrait>(
         // read header
         let mut header = vec![0u8; HEADER_LENGTH];
         let len = tokio::time::timeout(
-            std::time::Duration::from_millis(15000),
+            std::time::Duration::from_millis(crate::io_backend::read_timeout_ms()),
             obj.read_data(&mut header),
         )
         .await
@@ -138,7 +138,7 @@ pub(crate) async fn read_input_data<D: IoDeviceTrait>(
     let mut newdata = vec![0u8; read_size];
 
     let len = tokio::time::timeout(
-        std::time::Duration::from_millis(15000),
+        std::time::Duration::from_millis(crate::io_backend::read_timeout_ms()),
         obj.read_data(&mut newdata),
     )
     .await

@@ -68,6 +68,7 @@ use crate::config::{Action, SharedConfig};
 use crate::config::{TCP_DHU_PORT, TCP_SERVER_PORT};
 use crate::ev::spawn_ev_client_task;
 use crate::ev::BatteryData;
+use crate::focus_recovery::{self, FocusRecovery, RecoveryAction};
 use crate::ev::EvTaskCommand;
 use crate::mitm::endpoint_reader;
 use crate::mitm::proxy;
@@ -81,6 +82,11 @@ async fn transfer_monitor(
     tcp_bytes_written: Arc<AtomicUsize>,
     read_timeout: Duration,
     config: SharedConfig,
+    focus_recovery: Arc<FocusRecovery>,
+    // Queue that ends up encrypted+transmitted to the head unit (tx_md).
+    tx_toward_hu: Sender<Packet>,
+    // Queue that ends up encrypted+transmitted to the phone (tx_hu).
+    tx_toward_md: Sender<Packet>,
 ) -> Result<()> {
     let mut usb_bytes_out_last: usize = 0;
     let mut tcp_bytes_out_last: usize = 0;
@@ -140,6 +146,52 @@ async fn transfer_monitor(
             tcp_bytes_out_last = tcp_bytes_out;
         }
 
+        // Focus-recovery escalation: while an injected minimize attempt is
+        // being supervised, run the recovery steps instead of stalling out.
+        if let Some(action) = focus_recovery.due_action() {
+            match action {
+                RecoveryAction::SendPings => {
+                    let ping = || Packet {
+                        channel: 0,
+                        flags: focus_recovery::PKT_FLAGS_SINGLE,
+                        final_length: None,
+                        payload: FocusRecovery::ping_request_payload(),
+                    };
+                    try_send_recovery_packet(&tx_toward_hu, ping(), "PING_REQUEST -> HU");
+                    try_send_recovery_packet(&tx_toward_md, ping(), "PING_REQUEST -> MD");
+                }
+                RecoveryAction::SendProjected(channel) => {
+                    let projected = || Packet {
+                        channel,
+                        flags: focus_recovery::PKT_FLAGS_SINGLE,
+                        final_length: None,
+                        payload: FocusRecovery::projected_request_payload(),
+                    };
+                    // The HU-bound copy is the lever the minimize script's own
+                    // NATIVE request demonstrably works through; the MD-bound
+                    // copy is the protocol-canonical HU→MD direction. Whichever
+                    // endpoint considers it unexpected will ignore it.
+                    try_send_recovery_packet(
+                        &tx_toward_hu,
+                        projected(),
+                        "VIDEO_FOCUS_REQUEST(PROJECTED) -> HU",
+                    );
+                    try_send_recovery_packet(
+                        &tx_toward_md,
+                        projected(),
+                        "VIDEO_FOCUS_REQUEST(PROJECTED) -> MD",
+                    );
+                }
+                RecoveryAction::GiveUp => {
+                    // Reset the stall baseline so the detector measures a fresh
+                    // window from here instead of firing immediately.
+                    stall_check = Instant::now();
+                    stall_usb_bytes_last = usb_bytes_out;
+                    stall_tcp_bytes_last = tcp_bytes_out;
+                }
+            }
+        }
+
         // transfer stall detection
         if stall_check.elapsed() > read_timeout {
             // compute delta since last check
@@ -147,7 +199,16 @@ async fn transfer_monitor(
             stall_tcp_bytes_last = tcp_bytes_out - stall_tcp_bytes_last;
 
             if stall_usb_bytes_last == 0 || stall_tcp_bytes_last == 0 {
-                return Err("unexpected transfer stall".into());
+                if focus_recovery.is_active() {
+                    // A supervised minimize attempt is in progress — suppress
+                    // the teardown and give the recovery steps a chance.
+                    info!(
+                        "{} 🛡️ transfer stall during focus recovery — suppressed (usb_delta={} tcp_delta={})",
+                        NAME, stall_usb_bytes_last, stall_tcp_bytes_last
+                    );
+                } else {
+                    return Err("unexpected transfer stall".into());
+                }
             }
 
             // save values for next iteration
@@ -167,6 +228,30 @@ async fn transfer_monitor(
         }
 
         sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Best-effort injection of a recovery packet. `try_send` on purpose: if the
+/// queue is full the pipeline is backpressure-blocked (most likely a hung USB
+/// write to a frozen head unit) and blocking here would also freeze the
+/// monitor. A full queue is itself the key diagnostic, so it is logged loudly.
+fn try_send_recovery_packet(tx: &Sender<Packet>, pkt: Packet, label: &str) {
+    match tx.try_send(pkt) {
+        Ok(()) => {
+            info!("{} 🛡️ focus-recovery: injected {}", NAME, label);
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(
+                "{} 🛡️ focus-recovery: cannot inject {} — queue FULL (pipeline backpressured, endpoint write likely hung)",
+                NAME, label
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            warn!(
+                "{} 🛡️ focus-recovery: cannot inject {} — queue closed (session tearing down)",
+                NAME, label
+            );
+        }
     }
 }
 
@@ -719,6 +804,14 @@ pub async fn io_loop(
             }
         };
         let read_timeout = Duration::from_secs(config.timeout_secs.into());
+        crate::io_backend::set_read_timeout_ms(config.read_timeout_secs as u64 * 1000);
+
+        // Watchdog for injected VIDEO_FOCUS_REQUEST minimize attempts,
+        // shared between both proxy tasks and the transfer monitor.
+        let focus_recovery_state = Arc::new(FocusRecovery::new(
+            config.focus_recovery,
+            config.focus_recovery_grace_secs,
+        ));
 
         let mut client_mac: Option<MacAddress> = None;
         let mut md_tcp: Option<NativeTcpStream> = None;
@@ -1060,6 +1153,7 @@ pub async fn io_loop(
             persistent_media_channels.clone(),
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
+            Some(focus_recovery_state.clone()),
         ));
         from_stream = spawn!(proxy(
             ProxyType::MobileDevice,
@@ -1081,6 +1175,7 @@ pub async fn io_loop(
             persistent_media_channels.clone(),
             media_tap_endpoints.clone(),
             ws_event_tx.clone(),
+            Some(focus_recovery_state.clone()),
         ));
 
         // Thread for monitoring transfer
@@ -1090,6 +1185,9 @@ pub async fn io_loop(
             stream_bytes,
             read_timeout,
             shared_config.clone(),
+            focus_recovery_state.clone(),
+            tx_md.clone(),
+            tx_hu.clone(),
         ));
 
         // Background task to interrupt wireless session if USB is plugged in
